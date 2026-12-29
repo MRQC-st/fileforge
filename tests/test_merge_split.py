@@ -240,6 +240,58 @@ def test_excel_split_by_rows_keeps_header_and_style(tmp_path):
     assert load_workbook(parts[2])["data"].max_row == 3     # 表头 + 2 行
 
 
+@pytest.mark.parametrize("keep_header", [True, False])
+def test_excel_row_split_uses_each_sheets_dimensions(tmp_path, keep_header):
+    from openpyxl import Workbook, load_workbook
+    p = tmp_path / "sizes.xlsx"
+    wb = Workbook()
+    wb.active.title = "First"
+    for i, ws in enumerate((wb.active, wb.create_sheet("Second"))):
+        ws.column_dimensions["A"].width = 22 + i * 10
+        for r in range(1, 6):
+            ws.append([r])
+            ws.row_dimensions[r].height = 15 + i * 10 + r
+    wb.save(p)
+
+    _, s = _run("excel_split", str(p), split_mode="row", size=2, keep_header=keep_header)
+    assert s["ok"] == 1
+    parts = _parts(tmp_path, "sizes", ".xlsx")
+    groups = [[1, 2, 3], [1, 4, 5]] if keep_header else [[1, 2], [3, 4], [5]]
+    assert len(parts) == 2 * len(groups)
+    for i, path in enumerate(parts):
+        sheet, chunk = divmod(i, len(groups))
+        result = load_workbook(path).active
+        assert result.title == wb.worksheets[sheet].title
+        assert result.column_dimensions["A"].width == 22 + sheet * 10
+        expected = groups[chunk]
+        assert [c.value for c in result["A"]] == expected
+        assert set(result.row_dimensions) == set(range(1, len(expected) + 1))
+        for row, original in enumerate(expected, 1):
+            assert result.row_dimensions[row].height == 15 + sheet * 10 + original
+
+
+def test_excel_row_split_only_keeps_complete_merges(tmp_path):
+    from openpyxl import Workbook, load_workbook
+    p = tmp_path / "merged.xlsx"
+    wb = Workbook()
+    ws = wb.active
+    for i in range(1, 6):
+        ws.append(["A%d" % i, None, "C%d" % i, "D%d" % i])
+    ws.merge_cells("A1:B1")  # 重复表头
+    ws.merge_cells("A4:B5")  # 完整落在第二块
+    ws.merge_cells("C3:C4")  # 跨块
+    ws.merge_cells("D1:D4")  # 表头与第二块之间有缺行
+    wb.save(p)
+
+    _, s = _run("excel_split", str(p), split_mode="row", size=2)
+    assert s["ok"] == 1
+    first, second = [load_workbook(f).active for f in _parts(tmp_path, "merged", ".xlsx")]
+    assert {str(r) for r in first.merged_cells.ranges} == {"A1:B1"}
+    assert {str(r) for r in second.merged_cells.ranges} == {"A1:B1", "A2:B3"}
+    assert second["A2"].value == "A4"
+    assert second["D3"].value == "D5"
+
+
 def test_excel_merge_renames_duplicate_sheets(tmp_path):
     from openpyxl import Workbook, load_workbook
     f1 = tmp_path / "1.xlsx"; f2 = tmp_path / "2.xlsx"

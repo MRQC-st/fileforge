@@ -422,13 +422,35 @@ def _copy_cell(src, dst):
         dst.alignment = _cpy(src.alignment)
 
 
-def _copy_dimensions(ws_src, ws_dst):
+def _copy_dimensions(ws_src, ws_dst, row_map=None):
     for k, d in ws_src.column_dimensions.items():
         if d.width is not None:
             ws_dst.column_dimensions[k].width = d.width
-    for k, d in ws_src.row_dimensions.items():
-        if d.height is not None:
-            ws_dst.row_dimensions[k].height = d.height
+    rows = row_map.items() if row_map is not None else ((k, k) for k in ws_src.row_dimensions)
+    for src_row, dst_row in rows:
+        dim = ws_src.row_dimensions.get(src_row)
+        if dim is not None and dim.height is not None:
+            ws_dst.row_dimensions[dst_row].height = dim.height
+
+
+def _copy_row_chunk(ws_src, ws_dst, rows):
+    """把表头和当前数据块放到新表，按实际行号搬移行高与合并区域。"""
+    row_map = {}
+    for dst_row, cells in enumerate(rows, 1):
+        row_map[cells[0].row] = dst_row
+        for c in cells:
+            if c.value is None and not c.has_style:
+                continue
+            _copy_cell(c, ws_dst.cell(row=dst_row, column=c.column))
+    _copy_dimensions(ws_src, ws_dst, row_map)
+    for area in ws_src.merged_cells.ranges:
+        top = row_map.get(area.min_row)
+        bottom = row_map.get(area.max_row)
+        # 后续分片可能只有表头和合并区末行，中间缺行时不能合并。
+        if top is None or bottom is None or bottom - top != area.max_row - area.min_row:
+            continue
+        ws_dst.merge_cells(start_row=top, end_row=bottom,
+                           start_column=area.min_col, end_column=area.max_col)
 
 
 def _copy_sheet(ws_src, wb_dst, title, with_merge=True):
@@ -504,28 +526,18 @@ def _run_excel_split(ctx):
                     if not data:
                         continue
                     for s in range(0, len(data), n):
-                        tasks.append((ws.title, header, data[s:s + n]))
+                        chunk = data[s:s + n]
+                        if header is not None:
+                            chunk.insert(0, header)
+                        tasks.append((ws, chunk))
                 if len(tasks) <= 1:
                     ctx.skip(path, "数据行不足拆分（每文件 %d 行）" % n)
                     continue
-                for i, (title, header, chunk) in enumerate(tasks, 1):
+                for i, (source, chunk) in enumerate(tasks, 1):
                     out_wb = Workbook()
                     out_wb.remove(out_wb.active)
-                    ws_out = out_wb.create_sheet(title=title[:31])
-                    r = 1
-                    if header is not None:
-                        for c in header:
-                            nc = ws_out.cell(row=1, column=c.column)
-                            _copy_cell(c, nc)
-                        r = 2
-                    for row_cells in chunk:
-                        for c in row_cells:
-                            if c.value is None and not c.has_style:
-                                continue
-                            nc = ws_out.cell(row=r, column=c.column)
-                            _copy_cell(c, nc)
-                        r += 1
-                    _copy_dimensions(ws, ws_out)
+                    ws_out = out_wb.create_sheet(title=source.title[:31])
+                    _copy_row_chunk(source, ws_out, chunk)
                     out = _part_path(path, i)
                     out_wb.save(out)
                     undo.created(out)
